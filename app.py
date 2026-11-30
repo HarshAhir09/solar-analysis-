@@ -1,40 +1,35 @@
 
-import streamlit as st
 import pandas as pd
-import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
 from sqlalchemy import create_engine, text
 
-# Page settings
-st.set_page_config(
-    page_title="Solar Plant Analytics",
-    page_icon="☀️",
-    layout="wide"
-)
+st.set_page_config(page_title="Solar Plant Analytics", page_icon="☀️", layout="wide")
 
-st.title("☀️ Solar Plant Underperformance Investigation")
-st.write("Solar Power Generation Monitoring Dashboard")
+# Simple card styling for the metrics
+st.markdown("""
+<style>
+[data-testid="stMetric"] {
+    background: rgba(148,163,184,0.08);
+    border: 1px solid rgba(148,163,184,0.25);
+    border-radius: 12px; padding: 12px 16px;
+}
+</style>
+""", unsafe_allow_html=True)
 
-# Connect to Neon PostgreSQL
+
+# ---------- Load data ----------
 @st.cache_data(ttl=300)
 def load_data():
-    url = st.secrets["DATABASE_URL"]
-
-    url = url.replace(
-        "postgresql://",
-        "postgresql+psycopg://",
-        1
-    )
-
+    url = st.secrets["DATABASE_URL"].replace("postgresql://", "postgresql+psycopg://", 1)
     engine = create_engine(url, pool_pre_ping=True)
-
     with engine.connect() as conn:
-        df = pd.read_sql(
-            text("SELECT * FROM solar_readings"),
-            conn
-        )
+        df = pd.read_sql(text("SELECT * FROM solar_readings"), conn)
 
     df["DATE_TIME"] = pd.to_datetime(df["DATE_TIME"])
-
+    for col in ["underperforming", "missing_power", "missing_weather"]:
+        df[col] = df[col].astype(str).str.lower().isin(["true", "t", "1"])
     return df
 
 
@@ -45,203 +40,86 @@ except Exception:
     st.stop()
 
 
-# Sidebar
-st.sidebar.header("Dashboard Filters")
+# ---------- Sidebar ----------
+st.sidebar.header("☀️ Filters")
 
-# Convert inverter IDs to simple names
 inverter_ids = sorted(df["SOURCE_KEY"].dropna().unique())
+names = {inv: f"Inverter {i + 1}" for i, inv in enumerate(inverter_ids)}
+inverter = st.sidebar.selectbox("Inverter", inverter_ids, format_func=lambda x: names[x])
 
-inverter_names = {
-    inv_id: f"Inverter {i + 1}"
-    for i, inv_id in enumerate(inverter_ids)
-}
+data = df[df["SOURCE_KEY"] == inverter].sort_values("DATE_TIME")
 
-# Dropdown showing Inverter 1, 2, 3...
-selected_inverter = st.sidebar.selectbox(
-    "Select Inverter",
-    inverter_ids,
-    format_func=lambda x: inverter_names[x]
-)
-
-# Filter selected inverter
-data = df[
-    df["SOURCE_KEY"] == selected_inverter
-].copy()
-
-data = data.sort_values("DATE_TIME")
-
-# Date filter
-min_date = data["DATE_TIME"].min().date()
-max_date = data["DATE_TIME"].max().date()
-
-date_range = st.sidebar.date_input(
-    "Select Date Range",
-    value=(min_date, max_date),
-    min_value=min_date,
-    max_value=max_date
-)
-
-if len(date_range) == 2:
-    start_date, end_date = date_range
-
-    data = data[
-        (data["DATE_TIME"].dt.date >= start_date) &
-        (data["DATE_TIME"].dt.date <= end_date)
-    ]
+min_d, max_d = data["DATE_TIME"].min().date(), data["DATE_TIME"].max().date()
+dates = st.sidebar.date_input("Date range", (min_d, max_d), min_value=min_d, max_value=max_d)
+if len(dates) == 2:
+    data = data[data["DATE_TIME"].dt.date.between(dates[0], dates[1])]
 
 if data.empty:
     st.warning("No data available for selected dates.")
     st.stop()
 
 
-# Dashboard metrics
-st.subheader("📊 Performance Overview")
+# ---------- Header & KPIs ----------
+st.title("☀️ Solar Plant Underperformance Investigation")
+st.caption(f"{names[inverter]} · {data['DATE_TIME'].min():%d %b %Y} → {data['DATE_TIME'].max():%d %b %Y}")
+
+low = data[data["underperforming"]]
+avg_pr = data["AC_POWER"].sum() / data["expected_power"].sum()
 
 c1, c2, c3, c4 = st.columns(4)
+c1.metric("Total Readings", f"{len(data):,}")
+c2.metric("Avg Performance Ratio", f"{avg_pr:.1%}")
+c3.metric("Low Output Periods", len(low))
+c4.metric("Missing Data", int(data["missing_power"].sum() + data["missing_weather"].sum()))
 
-total_readings = len(data)
-low_output = int(data["underperforming"].sum())
-missing_power = int(data["missing_power"].sum())
-missing_weather = int(data["missing_weather"].sum())
 
-c1.metric("Total Readings", total_readings)
-c2.metric("Low Output Periods", low_output)
-c3.metric("Missing Power", missing_power)
-c4.metric("Missing Weather", missing_weather)
+# ---------- Charts ----------
+def tidy(fig, height=400):
+    fig.update_layout(height=height, margin=dict(t=40, b=10), hovermode="x unified",
+                      legend=dict(orientation="h", y=1.08, x=1, xanchor="right"))
+    return fig
 
-st.divider()
 
-# Actual vs Expected Power
-st.subheader("⚡ Actual vs Expected Power")
+tab1, tab2, tab3, tab4 = st.tabs(["⚡ Power", "🌦️ Weather", "📈 Performance Ratio", "📋 Report"])
 
-fig1 = px.line(
-    data,
-    x="DATE_TIME",
-    y=["AC_POWER", "expected_power"],
-    title="Solar Power Performance Comparison",
-    labels={
-        "DATE_TIME": "Date and Time",
-        "value": "AC Power",
-        "variable": "Power Type"
-    }
-)
+with tab1:
+    fig = go.Figure()
+    fig.add_scatter(x=data["DATE_TIME"], y=data["expected_power"], name="Expected",
+                    line=dict(color="#3B82F6", dash="dash"))
+    fig.add_scatter(x=data["DATE_TIME"], y=data["AC_POWER"], name="Actual",
+                    line=dict(color="#F59E0B"))
+    fig.add_scatter(x=low["DATE_TIME"], y=low["AC_POWER"], name="Low output", mode="markers",
+                    marker=dict(color="#EF4444", size=7, symbol="x"))
+    fig.update_yaxes(title="AC Power")
+    st.plotly_chart(tidy(fig))
 
-st.plotly_chart(fig1, use_container_width=True)
+with tab2:
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                        subplot_titles=("Solar Irradiation", "Ambient Temperature (°C)"))
+    fig.add_scatter(x=data["DATE_TIME"], y=data["IRRADIATION"], name="Irradiation",
+                    fill="tozeroy", line=dict(color="#FBBF24"), row=1, col=1)
+    fig.add_scatter(x=data["DATE_TIME"], y=data["AMBIENT_TEMPERATURE"], name="Temperature",
+                    line=dict(color="#EC4899"), row=2, col=1)
+    st.plotly_chart(tidy(fig, 500))
 
-# Irradiation graph
-st.subheader("☀️ Solar Irradiation")
+with tab3:
+    fig = go.Figure()
+    fig.add_scatter(x=data["DATE_TIME"], y=data["performance_ratio"], name="Performance ratio",
+                    line=dict(color="#3B82F6"))
+    fig.add_hline(y=0.8, line_dash="dash", line_color="red", annotation_text="80% Threshold")
+    fig.update_yaxes(tickformat=".0%")
+    st.plotly_chart(tidy(fig))
 
-fig2 = px.line(
-    data,
-    x="DATE_TIME",
-    y="IRRADIATION",
-    title="Solar Irradiation Over Time",
-    labels={
-        "DATE_TIME": "Date and Time",
-        "IRRADIATION": "Irradiation"
-    }
-)
+with tab4:
+    if low.empty:
+        st.success("No low-output readings found.")
+    else:
+        st.warning(f"{len(low)} low-output readings detected.")
+        cols = ["DATE_TIME", "AC_POWER", "expected_power", "IRRADIATION", "performance_ratio"]
+        st.dataframe(low[cols], hide_index=True)
+        st.download_button("📥 Download Report", low[cols].to_csv(index=False),
+                           "solar_underperformance_report.csv", "text/csv")
 
-st.plotly_chart(fig2, use_container_width=True)
 
-# Temperature graph
-st.subheader("🌡️ Ambient Temperature")
-
-fig3 = px.line(
-    data,
-    x="DATE_TIME",
-    y="AMBIENT_TEMPERATURE",
-    title="Ambient Temperature Over Time",
-    labels={
-        "DATE_TIME": "Date and Time",
-        "AMBIENT_TEMPERATURE": "Temperature (°C)"
-    }
-)
-
-st.plotly_chart(fig3, use_container_width=True)
-
-# Performance ratio
-st.subheader("📈 Performance Ratio")
-
-fig4 = px.line(
-    data,
-    x="DATE_TIME",
-    y="performance_ratio",
-    title="Actual Power / Expected Power",
-    labels={
-        "DATE_TIME": "Date and Time",
-        "performance_ratio": "Performance Ratio"
-    }
-)
-
-fig4.add_hline(
-    y=0.8,
-    line_dash="dash",
-    line_color="red",
-    annotation_text="80% Threshold"
-)
-
-st.plotly_chart(fig4, use_container_width=True)
-
-# Underperformance report
-st.subheader("⚠️ Underperformance Report")
-
-low_data = data[
-    data["underperforming"] == True
-].copy()
-
-if low_data.empty:
-    st.success("No low-output readings found.")
-else:
-    st.warning(
-        f"{len(low_data)} low-output readings detected."
-    )
-
-    report_columns = [
-        "DATE_TIME",
-        "AC_POWER",
-        "expected_power",
-        "IRRADIATION",
-        "performance_ratio"
-    ]
-
-    st.dataframe(
-        low_data[report_columns],
-        use_container_width=True
-    )
-
-    # Download report
-    csv = low_data[report_columns].to_csv(index=False)
-
-    st.download_button(
-        label="📥 Download Underperformance Report",
-        data=csv,
-        file_name="solar_underperformance_report.csv",
-        mime="text/csv"
-    )
-
-# Complete dataset
-st.subheader("📋 Complete Solar Dataset")
-
-with st.expander("View All Records"):
-    st.dataframe(data, use_container_width=True)
-
-st.download_button(
-    label="📥 Download Complete Data",
-    data=data.to_csv(index=False),
-    file_name="solar_complete_data.csv",
-    mime="text/csv"
-)
-
-st.divider()
-
-st.info(
-    "Low-output periods are identified using a historical "
-    "irradiation-based baseline and an 80% threshold. "
-    "These flags do not establish the cause of underperformance."
-)
-
-st.caption(
-    "Solar Plant Underperformance Investigation | "
-    "Google Colab + Neon PostgreSQL + Streamlit"
-)
+st.info("Low-output periods use a historical irradiation-based baseline and an 80% threshold. "
+        "These flags do not establish the cause of underperformance.")
